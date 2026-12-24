@@ -47,6 +47,8 @@ export interface Hello {
   session: SessionInfo;
   state: SessionState;
   notify: boolean;
+  /** The session answers "leaf" requests. One whose extension is older never does, so the daemon does not ask it. */
+  answersLeaf?: boolean;
 }
 
 export interface Update {
@@ -66,6 +68,8 @@ export interface Result {
   models?: ModelChoice[];
   /** Thinking levels of the session's model, for a /thinking choice. */
   thinking?: ThinkingChoice;
+  /** For a "leaf" request: the entry that the session continues from, or null when it has no entries. */
+  leaf?: string | null;
 }
 
 /** A model that a session can switch to. */
@@ -97,7 +101,12 @@ export type Request =
   | { type: "stop"; id: string }
   | { type: "notify"; id: string; enabled: boolean }
   | { type: "summary"; id: string; replyTo: number }
-  | { type: "last"; id: string; replyTo: number };
+  | { type: "last"; id: string; replyTo: number }
+  /**
+   * The session answers with its leaf. Several Pi processes can have one session open, and each
+   * appends to its own branch of the session file. The leaf tells which branch is this process's.
+   */
+  | { type: "leaf"; id: string };
 
 /** While away, every session notifies when it stops. */
 export interface Away {

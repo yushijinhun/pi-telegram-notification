@@ -28,6 +28,8 @@ const MAX_CHOICES = 8;
 const MODEL_PAGE_SIZE = 8;
 /** Summarizing asks a model, through the session, so it takes longer than a button round trip. */
 const SUMMARY_TIMEOUT_MS = 120_000;
+/** A session tells its leaf at once. One that takes longer is stuck, and /dashboard does not wait for it. */
+const LEAF_TIMEOUT_MS = 2_000;
 
 export interface DaemonOptions {
   telegram: TelegramConfig;
@@ -43,9 +45,9 @@ export interface DaemonOptions {
 
 /** A message that waits for a button. */
 type Pending =
-  | { kind: "route"; message: number; prompt: string; sessions: string[]; created: number }
+  | { kind: "route"; message: number; prompt: string; sessions: Array<{ id: string; pid: number }>; created: number }
   | { kind: "new"; message: number; prompt: string; dirs: string[]; created: number }
-  | { kind: "model"; session: string; name: string; models: ModelChoice[]; page: number; created: number }
+  | { kind: "model"; session: string; pid: number; name: string; models: ModelChoice[]; page: number; created: number }
   | { kind: "stale"; message: TgMessage; created: number };
 
 type SendOptions = {
@@ -346,7 +348,7 @@ export class Daemon {
   }
 
   /**
-   * One message per running session: the tool it is inside, the last things it
+   * One message per running Pi process: the tool it is inside, the last things it
    * said, and how long ago anything happened. Read from the session files, so a
    * session in a long tool call still answers, and nothing is asked of the agent.
    */
@@ -357,8 +359,7 @@ export class Daemon {
       return;
     }
     for (const live of sessions) {
-      const activity = await this.activityOf(live);
-      const sent = await this.say(undefined, describeActivity(live, activity), { html: true, keyboard: dashboardKeyboard(live), session: live });
+      const sent = await this.say(undefined, await this.snapshot(live), { html: true, keyboard: dashboardKeyboard(live), session: live });
       if (sent === undefined) continue;
       this.dashboards.add(sent);
       for (const old of this.dashboards) {
@@ -368,10 +369,26 @@ export class Daemon {
     }
   }
 
-  /** The activity of one session, or undefined when it has no session file yet. */
-  private async activityOf(live: LiveSession): Promise<Activity | undefined> {
+  /** The text of a /dashboard entry: what this Pi process is doing right now. */
+  private async snapshot(live: LiveSession): Promise<string> {
     const file = live.session.file ?? await findSessionFile(this.options.sessionsDir, live.session.id);
-    return file ? readActivity(file) : undefined;
+    if (!file) return describeActivity(live, undefined);
+    // The leaf first: the file then has that entry, and all that the process wrote before it.
+    const leaf = await this.leafOf(live);
+    // Without a leaf, the activity is that of every process that has the session open.
+    const mixed = leaf === undefined
+      && this.hub.sessions().some((other) => other !== live && other.session.id === live.session.id);
+    return describeActivity(live, await readActivity(file, leaf), mixed);
+  }
+
+  /**
+   * The entry that the process continues from, or null when it has none. Undefined when
+   * the process does not tell: its extension is out of date, or it did not answer.
+   */
+  private async leafOf(live: LiveSession): Promise<string | null | undefined> {
+    if (!live.answersLeaf) return undefined;
+    const result = await this.hub.request(live, { type: "leaf" }, LEAF_TIMEOUT_MS);
+    return result.ok ? result.leaf : undefined;
   }
 
 
@@ -413,7 +430,7 @@ export class Daemon {
   }
 
   private async open(link: MessageLink, messageId: number): Promise<LiveSession> {
-    const live = this.hub.find(link.session);
+    const live = this.hub.find(link.session, link.pid);
     if (live) return live;
     const file = link.file && existsSync(link.file)
       ? link.file
@@ -443,7 +460,7 @@ export class Daemon {
       kind: "route",
       message: messageId,
       prompt,
-      sessions: sessions.map((live) => live.session.id),
+      sessions: sessions.map((live) => ({ id: live.session.id, pid: live.pid })),
       created: Date.now(),
     });
     const keyboard = sessions.map((live, index) => [button(buttonLabel(live), `s:${key}:${index}`)]);
@@ -473,7 +490,7 @@ export class Daemon {
   private async newSession(message: TgMessage, args: string, link: MessageLink | undefined): Promise<void> {
     const id = message.message_id;
     if (link) {
-      const cwd = this.hub.find(link.session)?.session.cwd ?? link.cwd;
+      const cwd = this.hub.find(link.session, link.pid)?.session.cwd ?? link.cwd;
       if (!cwd || !isDirectory(cwd)) {
         await this.say(id, "That session's directory is gone.");
         return;
@@ -510,7 +527,7 @@ export class Daemon {
   /** Reload one session, or all of them, for example after updating an extension. */
   private async reloadCommand(messageId: number, link: MessageLink | undefined): Promise<void> {
     if (link) {
-      const live = this.hub.find(link.session);
+      const live = this.hub.find(link.session, link.pid);
       if (!live) {
         await this.say(messageId, "That session is not running.");
         return;
@@ -536,7 +553,7 @@ export class Daemon {
       await this.say(messageId, "Reply to a message from a session to choose its model.");
       return;
     }
-    const live = this.hub.find(link.session);
+    const live = this.hub.find(link.session, link.pid);
     if (!live) {
       await this.say(messageId, "That session is not running.");
       return;
@@ -552,7 +569,7 @@ export class Daemon {
       return;
     }
     const name = label(live);
-    const key = this.remember({ kind: "model", session: live.session.id, name, models, page: 0, created: Date.now() });
+    const key = this.remember({ kind: "model", session: live.session.id, pid: live.pid, name, models, page: 0, created: Date.now() });
     await this.say(messageId, modelQuestion(name, models, 0), {
       keyboard: modelKeyboard(key, models, 0),
       session: live,
@@ -565,7 +582,7 @@ export class Daemon {
       await this.say(messageId, "Reply to a message from a session to choose its thinking level.");
       return;
     }
-    const live = this.hub.find(link.session);
+    const live = this.hub.find(link.session, link.pid);
     if (!live) {
       await this.say(messageId, "That session is not running.");
       return;
@@ -588,7 +605,7 @@ export class Daemon {
 
   private async stopCommand(messageId: number, link: MessageLink | undefined): Promise<void> {
     if (link) {
-      const live = this.hub.find(link.session);
+      const live = this.hub.find(link.session, link.pid);
       if (!live) {
         await this.say(messageId, "That session is not running.");
         return;
@@ -601,7 +618,7 @@ export class Daemon {
       return;
     }
     if (working.length === 1) return this.stopSession(working[0], messageId);
-    const keyboard = working.map((live) => [button(buttonLabel(live), `x:${live.session.id}`)]);
+    const keyboard = working.map((live) => [button(buttonLabel(live), `x:${target(live)}`)]);
     await this.say(messageId, "Stop which session?", { keyboard });
   }
 
@@ -614,10 +631,11 @@ export class Daemon {
   // Buttons
 
   private async onCallback(query: TgCallbackQuery): Promise<void> {
-    const [action = "", key = "", index = "0"] = (query.data ?? "").split(":");
+    const [action = "", key = "", index = "0", pid = ""] = (query.data ?? "").split(":");
     const where = query.message?.message_id;
-    if ("lxofap".includes(action) && action.length === 1) return this.onSessionButton(query, action, key);
-    if (action === "t") return this.onThinkingButton(query, key, index);
+    // These buttons name a session and its Pi process, see target(). Buttons sent before that name only the session.
+    if ("lxofap".includes(action) && action.length === 1) return this.onSessionButton(query, action, key, Number(index));
+    if (action === "t") return this.onThinkingButton(query, key, index, Number(pid));
 
     const pending = this.recall(key);
     if (!pending) {
@@ -626,7 +644,8 @@ export class Daemon {
       return;
     }
     if (action === "s" && pending.kind === "route") {
-      const live = this.hub.find(pending.sessions[Number(index)] ?? "");
+      const chosen = pending.sessions[Number(index)];
+      const live = chosen && this.hub.find(chosen.id, chosen.pid);
       if (!live) {
         await this.answer(query.id, "That session has closed.");
         return;
@@ -655,7 +674,7 @@ export class Daemon {
       const model = pending.models[Number(index)];
       if (!model) return this.answer(query.id);
       this.pending.delete(key);
-      const live = this.hub.find(pending.session);
+      const live = this.hub.find(pending.session, pending.pid);
       if (!live) {
         await this.answer(query.id, "That session has closed.");
         if (where !== undefined) await this.edit(where, "That session has closed.", { keyboard: [] });
@@ -683,9 +702,9 @@ export class Daemon {
   }
 
   /** A level button of the /thinking question. */
-  private async onThinkingButton(query: TgCallbackQuery, sessionId: string, level: string): Promise<void> {
+  private async onThinkingButton(query: TgCallbackQuery, sessionId: string, level: string, pid: number): Promise<void> {
     const where = query.message?.message_id;
-    const live = this.hub.find(sessionId);
+    const live = this.hub.find(sessionId, pid);
     if (!live) {
       await this.answer(query.id, "That session has closed.");
       if (where !== undefined) await this.edit(where, "That session has closed.", { keyboard: [] });
@@ -697,9 +716,9 @@ export class Daemon {
     if (where !== undefined) await this.edit(where, done, { keyboard: [] });
   }
 
-  /** Buttons of /ls entries and of the stop question. */
-  private async onSessionButton(query: TgCallbackQuery, action: string, sessionId: string): Promise<void> {
-    const live = this.hub.find(sessionId);
+  /** Buttons of /ls and /dashboard entries and of the stop question. */
+  private async onSessionButton(query: TgCallbackQuery, action: string, sessionId: string, pid: number): Promise<void> {
+    const live = this.hub.find(sessionId, pid);
     if (!live) {
       await this.answer(query.id, "That session is not running.");
       return;
@@ -707,8 +726,7 @@ export class Daemon {
     const where = query.message?.message_id;
     if (action === "a") {
       if (where === undefined) return this.answer(query.id, "This message is gone.");
-      const activity = await this.activityOf(live);
-      await this.edit(where, describeActivity(live, activity), { html: true, keyboard: dashboardKeyboard(live) });
+      await this.edit(where, await this.snapshot(live), { html: true, keyboard: dashboardKeyboard(live) });
       return this.answer(query.id, "Refreshed.");
     }
     if (action === "p") {
@@ -740,14 +758,13 @@ export class Daemon {
     if (!reaction.new_reaction?.length) return;
     if (!this.dashboards.has(reaction.message_id)) return;
     const link = await this.links.lookup(reaction.message_id);
-    const live = link ? this.hub.find(link.session) : undefined;
+    const live = link ? this.hub.find(link.session, link.pid) : undefined;
     if (!live) {
       await this.edit(reaction.message_id, "💤 That session is not running.");
       this.dashboards.delete(reaction.message_id);
       return;
     }
-    const activity = await this.activityOf(live);
-    await this.edit(reaction.message_id, describeActivity(live, activity), { html: true, keyboard: dashboardKeyboard(live) });
+    await this.edit(reaction.message_id, await this.snapshot(live), { html: true, keyboard: dashboardKeyboard(live) });
   }
 
   /** Ask the session for a status summary; the reply arrives as its own Telegram message. */
@@ -907,17 +924,25 @@ function modelKeyboard(key: string, models: ModelChoice[], page: number): TgButt
   return rows;
 }
 
-/** Three levels per row, with a mark on the current one. The button names the session, so it needs no pending state. */
+/** Three levels per row, with a mark on the current one. The button names the session and its process, so it needs no pending state. */
 function thinkingKeyboard(live: LiveSession, choice: ThinkingChoice): TgButton[][] {
   const buttons = choice.levels.map((level) =>
-    button(`${level === choice.current ? "✓ " : ""}${level}`, `t:${live.session.id}:${level}`));
+    button(`${level === choice.current ? "✓ " : ""}${level}`, `t:${live.session.id}:${level}:${live.pid}`));
   const rows: TgButton[][] = [];
   for (let start = 0; start < buttons.length; start += 3) rows.push(buttons.slice(start, start + 3));
   return rows;
 }
 
 function linkTo(message: number, live: LiveSession): MessageLink {
-  return { message, session: live.session.id, file: live.session.file, cwd: live.session.cwd };
+  return { message, session: live.session.id, pid: live.pid, file: live.session.file, cwd: live.session.cwd };
+}
+
+/**
+ * What a button says about whom it acts on: the session, then the Pi process.
+ * Several processes can have one session open, and a button of one is not for the others.
+ */
+function target(live: LiveSession): string {
+  return `${live.session.id}:${live.pid}`;
 }
 
 function label(live: LiveSession): string {
@@ -946,7 +971,7 @@ function describe(live: LiveSession): string {
 }
 
 function sessionKeyboard(live: LiveSession): TgButton[][] {
-  const id = live.session.id;
+  const id = target(live);
   const row = [button("Last answer", `l:${id}`)];
   if (live.state !== "idle") row.push(button("Stop", `x:${id}`));
   row.push(live.notify ? button("Notify off", `f:${id}`) : button("Notify on", `o:${id}`));
@@ -955,7 +980,7 @@ function sessionKeyboard(live: LiveSession): TgButton[][] {
 
 /** Buttons of a /dashboard entry: it is a snapshot, so it can be taken again. */
 export function dashboardKeyboard(live: LiveSession): TgButton[][] {
-  const id = live.session.id;
+  const id = target(live);
   const row = [button("Refresh", `a:${id}`), button("Summary", `p:${id}`), button("Last answer", `l:${id}`)];
   if (live.state !== "idle") row.push(button("Stop", `x:${id}`));
   return [row];
@@ -965,8 +990,9 @@ export function dashboardKeyboard(live: LiveSession): TgButton[][] {
  * One session as a few lines: state and how long it has been in it, the tool it
  * is inside with its command, the last things it said, and anything that looks
  * stuck. The last line is the tally, so a wrong answer is easy to spot.
+ * mixed says that the activity is that of several Pi processes with the session open.
  */
-export function describeActivity(live: LiveSession, activity: Activity | undefined): string {
+export function describeActivity(live: LiveSession, activity: Activity | undefined, mixed = false): string {
   const now = Date.now();
   const state = live.state === "working"
     ? `working ${duration(now - (activity?.turnStartedAt ?? live.since))}`
@@ -975,6 +1001,11 @@ export function describeActivity(live: LiveSession, activity: Activity | undefin
     `${stateIcon(live)} <b>${escapeHtml(label(live))}</b> · ${escapeHtml(state)}`,
     `<code>${escapeHtml(tildify(live.session.cwd))}</code>`,
   ];
+  if (mixed && activity) {
+    // An extension that is out of date does not tell its leaf. /reload loads the current one.
+    lines.push("⚠️ Another Pi process has this session open too, and this is the activity of both."
+      + (live.answersLeaf ? "" : " Send /reload to tell them apart."));
+  }
   if (activity?.lastUser) lines.push(`you: <i>“${escapeHtml(activity.lastUser)}”</i>`);
 
   const running = activity?.running ?? [];

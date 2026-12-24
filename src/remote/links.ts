@@ -5,6 +5,8 @@ import { dirname } from "node:path";
 export interface MessageLink {
   message: number;
   session: string;
+  /** The Pi process that the message is about. Several can have the session open. */
+  pid?: number;
   file?: string;
   cwd?: string;
 }

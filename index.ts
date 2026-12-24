@@ -179,9 +179,9 @@ export default function (pi: ExtensionAPI) {
       message = delivery.rejection
         ? `Notification sent as ${delivery.format} (${content.status}). Telegram rejected the rich message: ${delivery.rejection}`
         : `Notification sent (${content.status}).`;
-      // A reply to the notification in Telegram reaches this session.
+      // A reply to the notification in Telegram reaches this session, in this process.
       const info = sessionInfo(ctx);
-      const link: MessageLink = { message: delivery.messageId, session: info.id, file: info.file, cwd: info.cwd };
+      const link: MessageLink = { message: delivery.messageId, session: info.id, pid: process.pid, file: info.file, cwd: info.cwd };
       await appendLinks(linksPath(), [link]).catch(() => {});
     } catch (error) {
       message = `Notification failed: ${(error as Error).message}`;
@@ -351,6 +351,7 @@ export default function (pi: ExtensionAPI) {
       session: sessionInfo(ctx),
       state,
       notify: enabled,
+      answersLeaf: true,
     };
   }
 
@@ -401,13 +402,13 @@ export default function (pi: ExtensionAPI) {
     expected = undefined;
   }
 
-  function answer(id: string, ok: boolean, message?: string, choices?: Pick<Result, "models" | "thinking">): void {
+  function answer(id: string, ok: boolean, message?: string, data?: Pick<Result, "models" | "thinking" | "leaf">): void {
     remote?.send({
       type: "result",
       id,
       ok,
       ...(message ? { message } : {}),
-      ...choices,
+      ...data,
     });
   }
 
@@ -654,6 +655,10 @@ export default function (pi: ExtensionAPI) {
         answer(request.id, !failure, failure);
         return;
       }
+
+      case "leaf":
+        answer(request.id, true, undefined, { leaf: ctx.sessionManager.getLeafId() });
+        return;
     }
   }
 

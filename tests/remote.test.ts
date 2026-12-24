@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { appendFile, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -473,6 +473,141 @@ test("/ls lists sessions, and its buttons turn notifications on and send the las
   f.telegram.send({ text: "Next task.", reply_to_message: { message_id: entry.id } });
   await waitFor(() => f.telegram.sent("sendRichMessage")[2]);
   assert.equal(f.prompts.at(-1), "Next task.");
+});
+
+/** The calls of a Bot API method, once there are count of them. */
+function sent(f: Awaited<ReturnType<typeof fixture>>, method: string, count: number): Promise<Call[]> {
+  return waitFor(() => (f.telegram.sent(method).length >= count ? f.telegram.sent(method) : undefined));
+}
+
+/** A message entry of a session file, as a Pi process appends it under its leaf. */
+function entryLine(id: string, parentId: string | null, message: Record<string, unknown>): string {
+  const now = Date.now();
+  const entry = { type: "message", id, parentId, timestamp: new Date(now).toISOString(), message: { ...message, timestamp: now } };
+  return `${JSON.stringify(entry)}\n`;
+}
+
+/** Stands in for another Pi process that has the fixture's session open. Returns the requests it gets. */
+async function secondProcess(
+  t: TestContext,
+  f: Awaited<ReturnType<typeof fixture>>,
+  leaf?: string,
+): Promise<DaemonMessage[]> {
+  const requests: DaemonMessage[] = [];
+  const manager = f.session.sessionManager;
+  const client: RemoteClient = new RemoteClient({
+    path: join(f.dir, "daemon.sock"),
+    hello: () => ({
+      type: "hello",
+      version: PROTOCOL_VERSION,
+      pid: 4321,
+      host: "test",
+      session: { id: manager.getSessionId(), file: manager.getSessionFile(), cwd: f.dir },
+      state: "working",
+      notify: false,
+      // An extension that is out of date does not tell its leaf.
+      ...(leaf ? { answersLeaf: true } : {}),
+    }),
+    onMessage: (message) => {
+      if (message.type === "away") return;
+      requests.push(message);
+      client.send({ type: "result", id: message.id, ok: true, ...(message.type === "leaf" ? { leaf } : {}) });
+    },
+  });
+  client.start();
+  t.after(() => client.close());
+  await waitFor(() => f.daemon.sessions().length === 2);
+  return requests;
+}
+
+test("/dashboard shows two Pi processes of one session separately, and the buttons and replies of an entry reach its process", async (t) => {
+  const f = await fixture(t);
+  await f.session.prompt("First task.");
+  // Another Pi process opens the session. It continues from the newest entry, on its own branch,
+  // and the entries of both go into the one file in the order they are written.
+  const opened = f.session.sessionManager.getLeafId();
+  const requests = await secondProcess(t, f, "b2");
+  await appendFile(f.session.sessionManager.getSessionFile()!, [
+    entryLine("b1", opened, { role: "user", content: "Benchmark the parser." }),
+    entryLine("b2", "b1", {
+      role: "assistant",
+      model: "remote-model",
+      content: [
+        { type: "text", text: "Running the benchmark." },
+        { type: "toolCall", id: "c1", name: "bash", arguments: { command: "cargo bench" } },
+      ],
+    }),
+  ].join(""));
+  await f.session.prompt("Second task.");
+
+  f.telegram.send({ text: "/dashboard" });
+  const [own, other] = await sent(f, "sendMessage", 2);
+  assert.match(own.body.text, /^💤 .+\n.+\nyou: <i>“Second task\.”<\/i>\n\n<b>last said<\/b>\n· Done: First task\.\n· Done: Second task\.\n\n<i>last activity/);
+  assert.match(other.body.text, /^⚙️ .+\n.+\nyou: <i>“Benchmark the parser\.”<\/i>\n🛠 <b>bash<\/b> · <code>cargo bench<\/code> · \d+s\n\n<b>last said<\/b>\n· Done: First task\.\n· Running the benchmark\.\n\n<i>1 tool calls/);
+  const buttons = (call: Call) => Object.fromEntries(
+    (call.body.reply_markup.inline_keyboard.flat() as Array<{ text: string; callback_data: string }>)
+      .map((item) => [item.text, item.callback_data]),
+  );
+  assert.deepEqual(Object.keys(buttons(own)), ["Refresh", "Summary", "Last answer"]);
+  assert.deepEqual(Object.keys(buttons(other)), ["Refresh", "Summary", "Last answer", "Stop"]);
+
+  // The buttons of an entry act on its process.
+  f.telegram.press(buttons(own)["Last answer"], own.id!);
+  const last = await waitFor(() => f.telegram.sent("sendRichMessage")[0]);
+  assert.equal(last.body.reply_parameters.message_id, own.id);
+  assert.match(last.body.rich_message.markdown, /Done: Second task\./);
+  // Summary is written by the process of the entry, from its own branch. The model repeats what it is given.
+  const config = { botToken: TOKEN, chatId: String(CHAT), summaryModel: "remote-test/remote-model" };
+  await writeFile(join(f.dir, "telegram-notification.json"), JSON.stringify(config));
+  f.telegram.press(buttons(own).Summary, own.id!);
+  const summary = await waitFor(() => f.telegram.sent("sendRichMessage")[1]);
+  assert.equal(summary.body.reply_parameters.message_id, own.id);
+  assert.match(summary.body.rich_message.markdown, /^\*\*Pi summary\*\*[^]*user: First task[^]*user: Second task/);
+  assert.doesNotMatch(summary.body.rich_message.markdown, /Benchmark/);
+  f.telegram.press(buttons(other).Stop, other.id!);
+  await waitFor(() => requests.some((message) => message.type === "stop"));
+  assert.deepEqual(requests.map((message) => message.type), ["leaf", "stop"]);
+
+  // The button and a reaction refresh an entry with the activity of its process.
+  f.telegram.press(buttons(own).Refresh, own.id!);
+  f.telegram.push({
+    message_reaction: {
+      chat: { id: CHAT, type: "private" },
+      message_id: own.id,
+      user: { id: CHAT },
+      date: 0,
+      old_reaction: [],
+      new_reaction: [{ type: "emoji", emoji: "👍" }],
+    },
+  });
+  // Stop has also changed the other entry, to say that the process stops.
+  const edits = await sent(f, "editMessageText", 3);
+  assert.deepEqual(edits.map((edit) => edit.body.message_id), [other.id, own.id, own.id]);
+  for (const edit of edits.slice(1)) {
+    assert.match(edit.body.text, /^💤 .+\n.+\nyou: <i>“Second task\.”<\/i>\n/);
+    assert.deepEqual(edit.body.reply_markup.inline_keyboard, own.body.reply_markup.inline_keyboard);
+  }
+
+  // A reply to an entry is a prompt for its process.
+  f.telegram.send({ text: "Third task.", reply_to_message: { message_id: own.id } });
+  await waitFor(() => f.telegram.sent("sendRichMessage")[2]);
+  assert.equal(f.prompts.at(-1), "Third task.");
+  f.telegram.send({ text: "Benchmark the lexer too.", reply_to_message: { message_id: other.id } });
+  const prompt = await waitFor(() => requests.find((message) => message.type === "prompt"));
+  assert.equal(prompt.type === "prompt" && prompt.text, "Benchmark the lexer too.");
+  assert.equal(f.prompts.at(-1), "Third task.");
+});
+
+test("/dashboard says so when an entry shows two Pi processes, because one runs an extension that is out of date", async (t) => {
+  const f = await fixture(t);
+  await f.session.prompt("First task.");
+  const requests = await secondProcess(t, f);
+
+  f.telegram.send({ text: "/dashboard" });
+  const [own, other] = await sent(f, "sendMessage", 2);
+  assert.match(own.body.text, /^💤 .+\n.+\nyou: <i>“First task\.”<\/i>\n/);
+  assert.match(other.body.text, /^⚙️ .+\n.+\n⚠️ Another Pi process has this session open too, and this is the activity of both\. Send \/reload to tell them apart\.\nyou: <i>“First task\.”<\/i>\n/);
+  assert.deepEqual(requests, []);
 });
 
 test("/model lists the session's models, and a button changes the model", async (t) => {

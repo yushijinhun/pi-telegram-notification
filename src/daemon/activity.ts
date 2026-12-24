@@ -1,4 +1,4 @@
-import { open } from "node:fs/promises";
+import { open, type FileHandle } from "node:fs/promises";
 
 /**
  * What a running Pi session is doing right now, read from the end of its
@@ -7,10 +7,25 @@ import { open } from "node:fs/promises";
  *
  * The file is JSONL and only its tail matters: the last user message, the
  * assistant messages since then, and the tool calls that have no result yet.
+ *
+ * The entries form a tree. A Pi process appends to the branch that ends at its
+ * leaf, so two processes that have the same session open write two branches
+ * into one file, with their lines in the order they were written. Given the
+ * leaf of a process, only the entries on its branch count: the other lines are
+ * from the other process, or from a branch the user went back from. Without a
+ * leaf, every line of the tail counts.
  */
+
+type JsonRecord = Record<string, unknown>;
 
 /** How much of the file to read. A long tool output can be megabytes. */
 const TAIL_BYTES = 512 * 1024;
+
+/**
+ * How far back to look for a leaf. One further back gets an empty Activity: its process has done
+ * nothing while another one wrote this much, or the user went that far back in the session.
+ */
+const MAX_BYTES = 32 * 1024 * 1024;
 
 /** How many one-line progress entries to keep, oldest first. */
 const PROGRESS_LINES = 3;
@@ -54,50 +69,126 @@ export interface Activity {
   toolCalls: number;
   /** Failed tool results in the tail. */
   errors: number;
-  /** Unix milliseconds of the newest record in the file. */
+  /** Unix milliseconds of the newest record. */
   lastEventAt?: number;
 }
 
 /**
  * The activity of the session stored in file, or undefined when it cannot be read.
- * A file that is not JSONL at all still yields an Activity: the caller shows
- * what it has.
+ * leaf is the entry that the Pi process continues from, and null when it has no
+ * entries yet: only the branch that ends there counts. Without leaf, every record
+ * of the tail counts. A file that is not JSONL at all still yields an Activity:
+ * the caller shows what it has.
  */
-export async function readActivity(file: string): Promise<Activity | undefined> {
+export async function readActivity(file: string, leaf?: string | null): Promise<Activity | undefined> {
+  if (leaf === null) return activityFrom([]);
   try {
-    return parseActivity(await readTail(file, TAIL_BYTES));
+    return activityFrom(await readRecent(file, leaf));
   } catch {
     return undefined;
   }
 }
 
-/** Read at most `bytes` from the end of the file, without the partial first line. */
-async function readTail(file: string, bytes: number): Promise<string> {
+/**
+ * The records to derive the activity from: those in the last TAIL_BYTES of the
+ * file, or those on the branch that ends at leaf.
+ */
+async function readRecent(file: string, leaf: string | undefined): Promise<JsonRecord[]> {
   const handle = await open(file, "r");
   try {
     const { size } = await handle.stat();
-    const start = Math.max(0, size - bytes);
-    const buffer = Buffer.alloc(size - start);
-    await handle.read(buffer, 0, buffer.length, start);
-    const text = buffer.toString("utf8");
-    // When the read starts mid-file, its first line is a fragment: a drop of a
-    // JSON object parses as nothing, so it costs one line, not a wrong record.
-    if (start === 0) return text;
-    const newline = text.indexOf("\n");
-    return newline < 0 ? "" : text.slice(newline + 1);
+    if (leaf === undefined) return await readRecords(handle, Math.max(0, size - TAIL_BYTES), size);
+    // Read up to the last line that names the leaf. Another process may have written
+    // megabytes after that line, and none of that is on the branch.
+    const end = await endOf(handle, size, leaf);
+    if (end === undefined) return [];
+    for (let bytes = TAIL_BYTES; ; bytes = Math.min(MAX_BYTES, bytes * 4)) {
+      const start = Math.max(0, end - bytes);
+      const branch = branchOf(await readRecords(handle, start, end), leaf);
+      // Empty when the line of the leaf starts before this read: a tool output can be megabytes.
+      if (branch.length || start === 0 || bytes >= MAX_BYTES) return branch;
+    }
   } finally {
     await handle.close();
   }
 }
 
-/** Derive the activity from JSONL text. Split out so tests need no file. */
-export function parseActivity(text: string): Activity {
+/**
+ * Where the last line that names the entry ends: the line of the entry, or a later one
+ * that refers to it, such as a child of it. Undefined when the last MAX_BYTES of the file
+ * do not name the entry. This only looks for the ID in the bytes, and parses nothing.
+ */
+async function endOf(handle: FileHandle, size: number, entry: string): Promise<number | undefined> {
+  const name = JSON.stringify(entry);
+  for (let bytes = TAIL_BYTES; ; bytes = Math.min(MAX_BYTES, bytes * 4)) {
+    const start = Math.max(0, size - bytes);
+    const data = await read(handle, start, size);
+    const at = data.lastIndexOf(name);
+    if (at >= 0) {
+      const newline = data.indexOf("\n", at);
+      return newline < 0 ? size : start + newline + 1;
+    }
+    if (start === 0 || bytes >= MAX_BYTES) return undefined;
+  }
+}
+
+/** The bytes of the file from start to end. */
+async function read(handle: FileHandle, start: number, end: number): Promise<Buffer> {
+  const buffer = Buffer.alloc(end - start);
+  const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
+  return buffer.subarray(0, bytesRead);
+}
+
+/** The records of the file between start and end. */
+async function readRecords(handle: FileHandle, start: number, end: number): Promise<JsonRecord[]> {
+  const text = (await read(handle, start, end)).toString("utf8");
+  if (start === 0) return parseRecords(text);
+  // When the read starts mid-file, its first line is a fragment: a drop of a
+  // JSON object parses as nothing, so it costs one line, not a wrong record.
+  const newline = text.indexOf("\n");
+  return newline < 0 ? [] : parseRecords(text.slice(newline + 1));
+}
+
+function parseRecords(text: string): JsonRecord[] {
+  const records: JsonRecord[] = [];
+  for (const line of text.split("\n")) {
+    const record = parseRecord(line);
+    if (record) records.push(record);
+  }
+  return records;
+}
+
+/**
+ * The records on the branch that ends at leaf, oldest first, as far back as the
+ * records go. Empty when the leaf is not among them.
+ */
+function branchOf(records: JsonRecord[], leaf: string): JsonRecord[] {
+  const branch: JsonRecord[] = [];
+  let wanted: unknown = leaf;
+  // Pi writes an entry after its parent, so one pass from the end meets every ancestor.
+  for (let index = records.length - 1; index >= 0 && typeof wanted === "string"; index--) {
+    const record = records[index];
+    if (record.id !== wanted) continue;
+    branch.push(record);
+    wanted = record.parentId;
+  }
+  return branch.reverse();
+}
+
+/**
+ * Derive the activity from JSONL text: of the branch that ends at leaf, or of
+ * every record without one. Split out so tests need no file.
+ */
+export function parseActivity(text: string, leaf?: string): Activity {
+  const records = parseRecords(text);
+  return activityFrom(leaf === undefined ? records : branchOf(records, leaf));
+}
+
+function activityFrom(records: JsonRecord[]): Activity {
   const activity: Activity = { progress: [], running: [], toolCalls: 0, errors: 0 };
   const pending = new Map<string, RunningTool>();
 
-  for (const line of text.split("\n")) {
-    const record = parseRecord(line);
-    if (!record) continue;
+  for (const record of records) {
     const at = recordTime(record);
     if (at !== undefined) activity.lastEventAt = at;
 

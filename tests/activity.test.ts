@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
-import { hintOf, parseActivity } from "../src/daemon/activity.ts";
+import { hintOf, parseActivity, readActivity } from "../src/daemon/activity.ts";
 
 /** One JSONL record per entry, the way Pi writes them. */
 function lines(...records: Array<Record<string, unknown>>): string {
@@ -25,6 +28,11 @@ function result(toolCallId: string, toolName: string, at: number, isError = fals
     timestamp: new Date(at).toISOString(),
     message: { role: "toolResult", toolCallId, toolName, content: [{ type: "text", text: "out" }], isError, timestamp: at },
   };
+}
+
+/** The record as an entry of the session tree. A Pi process appends each entry under its leaf. */
+function entry(id: string, parentId: string | null, record: Record<string, unknown>): Record<string, unknown> {
+  return { id, parentId, ...record };
 }
 
 test("a tool call without a result is what the session is doing now", () => {
@@ -106,6 +114,79 @@ test("a broken or foreign line is skipped, not fatal", () => {
   const activity = parseActivity(["not json", "", "{\"type\":\"message\"}", lines(user("ok"))].join("\n"));
   assert.equal(activity.lastUser, "ok");
   assert.deepEqual(activity.running, []);
+});
+
+test("with two Pi processes on one session, the leaf of each selects its own branch", () => {
+  // Both opened the session at a1. The file has their entries in the order they were written.
+  const text = lines(
+    entry("u1", null, user("set up the repo", 1_000)),
+    entry("a1", "u1", assistant([{ type: "text", text: "The repo is set up." }], 2_000)),
+    entry("u2", "a1", user("run the benchmark", 3_000)),
+    entry("u3", "a1", user("write the docs", 4_000)),
+    entry("a2", "u2", assistant([{ type: "toolCall", id: "c1", name: "bash", arguments: { command: "cargo bench" } }], 5_000)),
+    entry("a3", "u3", assistant([
+      { type: "text", text: "Drafting the docs." },
+      { type: "toolCall", id: "c2", name: "write", arguments: { path: "README.md" } },
+    ], 6_000, "other-model")),
+    entry("r3", "a3", result("c2", "write", 7_000, true)),
+    entry("a4", "r3", assistant([{ type: "text", text: "The docs are written." }], 8_000, "other-model")),
+  );
+
+  const first = parseActivity(text, "a2");
+  assert.equal(first.lastUser, "run the benchmark");
+  assert.deepEqual(first.running.map((run) => run.hint), ["cargo bench"]);
+  assert.deepEqual(first.progress, ["The repo is set up."]);
+  assert.equal(first.lastTool, undefined);
+  assert.deepEqual([first.toolCalls, first.errors, first.lastEventAt, first.model], [1, 0, 5_000, "deepseek-flash"]);
+
+  const second = parseActivity(text, "a4");
+  assert.equal(second.lastUser, "write the docs");
+  assert.deepEqual(second.running, []);
+  assert.deepEqual(second.progress, ["The repo is set up.", "Drafting the docs.", "The docs are written."]);
+  assert.deepEqual([second.toolCalls, second.errors, second.lastEventAt, second.model], [1, 1, 8_000, "other-model"]);
+
+  // A third process that opened the session at a1 and has done nothing since.
+  const third = parseActivity(text, "a1");
+  assert.equal(third.lastUser, "set up the repo");
+  assert.deepEqual([third.toolCalls, third.lastEventAt], [0, 2_000]);
+
+  // Without a leaf, the newest prompt is of one process and the running tool of the other.
+  const both = parseActivity(text);
+  assert.equal(both.lastUser, "write the docs");
+  assert.deepEqual(both.running.map((run) => run.hint), ["cargo bench"]);
+});
+
+test("the read goes back to a leaf that has megabytes written after it", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-telegram-activity-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "session.jsonl");
+  // One process waits for a tool. The other has read a screenshot since, which is one long line.
+  const screenshot = { ...result("c2", "read", 6_000), details: "x".repeat(700 * 1024) };
+  await writeFile(file, lines(
+    { type: "session", version: 3, id: "s1", cwd: dir },
+    entry("u1", null, user("run the benchmark", 1_000)),
+    entry("a1", "u1", assistant([{ type: "toolCall", id: "c1", name: "bash", arguments: { command: "cargo bench" } }], 2_000)),
+    entry("u2", null, user("what is on the screen?", 3_000)),
+    entry("a2", "u2", assistant([{ type: "toolCall", id: "c2", name: "read", arguments: { path: "/tmp/screen.png" } }], 4_000)),
+    entry("r2", "a2", screenshot),
+  ));
+
+  const waiting = await readActivity(file, "a1");
+  assert.equal(waiting?.lastUser, "run the benchmark");
+  assert.deepEqual(waiting?.running.map((run) => run.hint), ["cargo bench"]);
+  assert.equal(waiting?.lastEventAt, 2_000);
+
+  // The leaf of the other process is the long line, which starts before the part that is read first.
+  const reading = await readActivity(file, "r2");
+  assert.equal(reading?.lastUser, "what is on the screen?");
+  assert.deepEqual(reading?.running, []);
+  assert.deepEqual(reading?.lastTool, { tool: "read", ok: true, at: 6_000 });
+
+  // A process that has no entries, and a leaf that is not in the file, have no activity.
+  for (const leaf of [null, "gone"]) {
+    assert.deepEqual(await readActivity(file, leaf), { progress: [], running: [], toolCalls: 0, errors: 0 });
+  }
+  assert.equal(await readActivity(join(dir, "missing.jsonl"), "a1"), undefined);
 });
 
 test("tool hints prefer the arguments that say what the call does", () => {

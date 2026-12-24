@@ -23,6 +23,8 @@ export interface LiveSession {
   session: SessionInfo;
   state: SessionState;
   notify: boolean;
+  /** Whether it answers "leaf" requests. */
+  answersLeaf: boolean;
   /** When it connected, for a stable order. */
   since: number;
   socket: Socket;
@@ -70,9 +72,13 @@ export class SessionHub {
     return [...this.live.values()].sort((a, b) => a.since - b.since);
   }
 
-  /** The process that has the session open, the newest if several do. */
-  find(sessionId: string): LiveSession | undefined {
-    return this.sessions().filter((live) => live.session.id === sessionId).at(-1);
+  /**
+   * A process that has the session open: the one with this pid, or else the newest.
+   * The pid is of the process that a button or a message is about, which may have exited since.
+   */
+  find(sessionId: string, pid?: number): LiveSession | undefined {
+    const open = this.sessions().filter((live) => live.session.id === sessionId);
+    return open.findLast((live) => live.pid === pid) ?? open.at(-1);
   }
 
   /** Wait until a matching session connects. */
@@ -155,6 +161,7 @@ export class SessionHub {
           session: message.session,
           state: message.state,
           notify: message.notify,
+          answersLeaf: message.answersLeaf === true,
           since: Date.now(),
           socket,
         };
