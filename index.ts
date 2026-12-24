@@ -11,7 +11,7 @@ import {
 import { Text } from "@earendil-works/pi-tui";
 import { readTelegramConfig } from "./src/config.ts";
 import { installNotificationFooter } from "./src/footer.ts";
-import { formatNotification, truncate, type NotificationContent } from "./src/format.ts";
+import { formatNotification, type NotificationContent } from "./src/format.ts";
 import { RemoteClient } from "./src/remote/client.ts";
 import { appendLinks, type MessageLink } from "./src/remote/links.ts";
 import { promptLine } from "./src/remote/prompt.ts";
@@ -28,6 +28,7 @@ import {
   type SessionState,
 } from "./src/remote/protocol.ts";
 import { formatRichMessage } from "./src/rich.ts";
+import { SUMMARY_PROMPT, summaryTranscript, type RunningCall } from "./src/summary.ts";
 import { sendTelegram } from "./src/telegram.ts";
 
 const ENTRY_TYPE = "telegram-notification";
@@ -40,14 +41,6 @@ const RELOAD_COMMAND = "telegram-reload";
 /** Status summaries are cheap and frequent, so they run on a small fast model, not on the working one. */
 const DEFAULT_SUMMARY_MODEL = "deepseek/deepseek-flash";
 const SUMMARY_TIMEOUT_MS = 90_000;
-/** How many transcript lines one summary sees. */
-const EXCERPT_LINES = 60;
-const SUMMARY_PROMPT = [
-  "You report on a coding session to its owner, who is reading on a phone away from the computer.",
-  "From the transcript, say in at most four short lines: what the agent is doing now, what it has finished,",
-  "and what it is waiting for or stuck on. Be concrete: names, numbers, commands, file paths.",
-  "No headings, no code blocks, no preamble. If the transcript does not show something, do not guess.",
-].join(" ");
 
 /** "provider/modelId" or a bare model id. */
 function splitModel(spec: string): [string | undefined, string] {
@@ -79,6 +72,11 @@ export default function (pi: ExtensionAPI) {
   let enabled = false;
   let lastAssistant: AssistantMessage | undefined;
   let outcome: AgentActivityOutcome | undefined;
+  // What a summary tells about the step that is not finished. Pi saves a message when it ends.
+  /** The assistant message that the model is writing. */
+  let writing: AssistantMessage | undefined;
+  /** The tool calls whose results Pi has not saved yet, by tool call ID. */
+  const running = new Map<string, RunningCall>();
 
   // Remote control through the daemon (daemon.ts).
   /** The current session, from session_start until session_shutdown. */
@@ -231,7 +229,7 @@ export default function (pi: ExtensionAPI) {
         model,
         {
           systemPrompt: SUMMARY_PROMPT,
-          messages: [{ role: "user", content: [{ type: "text", text: transcriptExcerpt(ctx) }], timestamp: Date.now() }],
+          messages: [{ role: "user", content: [{ type: "text", text: transcript(ctx) }], timestamp: Date.now() }],
         },
         { signal: AbortSignal.timeout(SUMMARY_TIMEOUT_MS) },
       )
@@ -243,40 +241,24 @@ export default function (pi: ExtensionAPI) {
       .filter((part) => part.type === "text")
       .map((part) => part.text)
       .join("\n")
+      // The summary is sent as plain text, where the marks of inline code would show.
+      .replaceAll("`", "")
       .trim();
     if (!text) throw new Error("the summary model said nothing");
     return text;
   }
 
-  /** The conversation so far, cut down to what a summary needs: what was asked, what was said, what failed. */
-  function transcriptExcerpt(ctx: ExtensionContext): string {
-    const lines: string[] = [];
-    for (const entry of ctx.sessionManager.getBranch()) {
-      if (entry.type !== "message") continue;
-      // The message union includes entries without content, such as bash output.
-      const message = entry.message as { role?: string; content?: unknown; isError?: boolean; toolName?: string };
-      const content = message.content;
-      const parts = Array.isArray(content) ? (content as Array<{ type?: string; text?: string; name?: string }>) : [];
-      const text = typeof content === "string"
-        ? content
-        : parts.filter((part) => part.type === "text").map((part) => part.text ?? "").join(" ");
-      const flat = text.replace(/\s+/g, " ").trim();
-      if (message.role === "user" || message.role === "assistant") {
-        if (flat) lines.push(`${message.role}: ${truncate(flat, 400)}`);
-        if (message.role === "assistant") {
-          const tools = parts.filter((part) => part.type === "toolCall").map((part) => part.name ?? "tool");
-          if (tools.length) lines.push(`assistant used: ${tools.join(", ")}`);
-        }
-      } else if (message.role === "toolResult" && message.isError) {
-        lines.push(`tool ${message.toolName ?? "tool"} failed: ${truncate(flat, 200)}`);
-      }
-    }
-    return [
-      `Session ${ctx.sessionManager.getSessionName() || ctx.sessionManager.getSessionId().slice(0, 8)} in ${ctx.cwd}.`,
-      `State: ${state === "working" ? "working" : state === "waiting" ? "waiting for an answer on the computer" : "idle"}.`,
-      "Transcript of the recent part, oldest first:",
-      ...lines.slice(-EXCERPT_LINES),
-    ].join("\n");
+  /** What the summary model is given: this process's own conversation, with the step that is not finished. */
+  function transcript(ctx: ExtensionContext): string {
+    return summaryTranscript({
+      session: ctx.sessionManager.getSessionName() || ctx.sessionManager.getSessionId().slice(0, 8),
+      cwd: ctx.cwd,
+      state,
+      entries: ctx.sessionManager.getBranch(),
+      streaming: writing,
+      running,
+      now: Date.now(),
+    });
   }
 
   pi.registerCommand(RELOAD_COMMAND, {
@@ -685,6 +667,8 @@ export default function (pi: ExtensionAPI) {
     outcome = undefined;
     away = false;
     replyTo = undefined;
+    writing = undefined;
+    running.clear();
     clearExpected();
     state = ctx.isIdle() ? "idle" : "working";
     current = ctx;
@@ -733,8 +717,43 @@ export default function (pi: ExtensionAPI) {
     setState(ctx.isIdle() ? "idle" : "working");
   });
 
+  pi.on("message_start", (event) => {
+    if (event.message.role === "assistant") writing = event.message;
+  });
+
+  // Each update has the message as far as it has arrived.
+  pi.on("message_update", (event) => {
+    if (event.message.role === "assistant") writing = event.message;
+  });
+
   pi.on("message_end", (event) => {
-    if (event.message.role === "assistant") lastAssistant = event.message;
+    if (event.message.role !== "assistant") return;
+    lastAssistant = event.message;
+    writing = undefined;
+  });
+
+  pi.on("tool_execution_start", (event) => {
+    running.set(event.toolCallId, { tool: event.toolName, args: event.args, since: Date.now(), parent: event.parentToolCallId });
+  });
+
+  // A partial result of bash is its output so far.
+  pi.on("tool_execution_update", (event) => {
+    const call = running.get(event.toolCallId);
+    if (call) call.partial = event.partialResult;
+  });
+
+  // Pi saves the results of the tool calls of one message together, when the last of them ends.
+  pi.on("tool_execution_end", (event) => {
+    const call = running.get(event.toolCallId);
+    if (!call) return;
+    // What a call inside another tool returned is not kept: the outer call reports it.
+    if (call.parent) running.delete(event.toolCallId);
+    else Object.assign(call, { ended: Date.now(), result: event.result, failed: event.isError });
+  });
+
+  // The results of the step are saved by now.
+  pi.on("turn_end", () => {
+    running.clear();
   });
 
   pi.on("agent_before_settle", (event) => {
@@ -745,6 +764,8 @@ export default function (pi: ExtensionAPI) {
   pi.on("agent_settled", async (event, ctx) => {
     const target = replyTo;
     replyTo = undefined;
+    writing = undefined;
+    running.clear();
     setState("idle");
     // A run started from Telegram answers there, even with notifications off.
     if (enabled || away || target !== undefined) {

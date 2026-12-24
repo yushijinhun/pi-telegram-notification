@@ -108,7 +108,7 @@ If Pi does not start working on a prompt within 10 seconds, for example because 
 ### Bot commands
 
 - `/ls` lists running sessions, one message each, with the name, directory, first prompt, state, and notification setting. Its buttons send the last answer, stop the run, and turn notifications on or off.
-- `/dashboard` (or `/d`) shows what each running session is doing right now, read from its session file, so it answers even while a session is inside a long tool call: the state and how long it has been in it, the running tool with its command and how long that command has run, the last three things the agent said, the last prompt you sent, and how many calls failed. React to an entry with **any emoji** and it refreshes in place, so one tap is one update with no new messages. Each entry also has **Refresh**, **Summary**, **Last answer** and **Stop**. **Summary** asks the session for a four-line written report; it runs on `summaryModel` (default `deepseek/deepseek-flash`), so reporting stays off your working model. Two Pi processes that have the same session open get one entry each. Both write to the same session file, so the daemon asks each process which entry it continues from, and shows only that branch of the session. A session that does not run the current extension does not answer, and its entry then says that it shows the activity of both processes: reload it after updating the extension.
+- `/dashboard` (or `/d`) shows what each running session is doing right now, read from its session file, so it answers even while a session is inside a long tool call: the state and how long it has been in it, the running tool with its command and how long that command has run, the last three things the agent said, the last prompt you sent, and how many calls failed. React to an entry with **any emoji** and it refreshes in place, so one tap is one update with no new messages. Each entry also has **Refresh**, **Summary**, **Last answer** and **Stop**. **Summary** asks the session for a written report of at most four sentences, see [Summary](#summary). Two Pi processes that have the same session open get one entry each. Both write to the same session file, so the daemon asks each process which entry it continues from, and shows only that branch of the session. A session that does not run the current extension does not answer, and its entry then says that it shows the activity of both processes: reload it after updating the extension.
 - `/model` shows the models of the session you reply to as buttons, with the current one marked. Choosing a model changes it for that session only. `/model provider/model` in a reply still runs Pi's own command. The session must run the current extension: reload it after updating the extension.
 - `/thinking` shows the thinking levels of the session you reply to as buttons, with the current one marked. `/thinking high` sets a level directly. Both change the level for that session only, through the extension API, so they also work outside WezTerm and while Pi is working. The session must run the current extension: reload it after updating the extension.
 - `/new [directory] [prompt]` starts Pi in a new WezTerm tab. The directory is a path, or the start of a directory name from past sessions, as in `/new robo fix the loader`. Without one match, buttons offer the matching or recent directories. As a reply, it uses that session's directory. Attachments go with the prompt.
@@ -117,6 +117,19 @@ If Pi does not start working on a prompt within 10 seconds, for example because 
 - `/help` explains the above.
 
 To start Pi, the daemon runs `wezterm cli --prefer-mux spawn` into the first window of the WezTerm mux server, then waits up to 45 seconds for the new Pi to connect from that pane (`WEZTERM_PANE`). The mux server's `PATH` must find `pi`. `PI_TELEGRAM_WEZTERM` and `PI_TELEGRAM_PI` override the two commands.
+
+### Summary
+
+The **Summary** button of a `/dashboard` entry asks the Pi process of that entry for a report of at most four sentences: what the agent is doing right now and for how long, what it has finished in this turn, and what it is waiting for or stuck on. The report is written by the model in `summaryModel` of `telegram-notification.json`, given as `provider/model` (default `deepseek/deepseek-flash`), so reporting stays off your working model. It also works while the agent is in the middle of a turn.
+
+The summary model is given this from the process's own conversation:
+
+- the prompt of the current turn, and messages you sent while the agent worked;
+- the newest steps of the turn: what the agent thought, its tool calls with their arguments, and the start and end of each result. Steps that do not fit are counted, with a few of the agent's thoughts from them;
+- what happens right now: the message that the model is writing, and the tool calls that are running with their output so far. For an idle session, this is the answer that ended the turn;
+- the earlier turns, each as its prompt and its answer.
+
+One request stays under about 18,000 characters, however long the turn is. All of it goes to the provider of `summaryModel`. A session that runs an older extension gives the summary model less: reload it after updating the extension.
 
 ### Away mode
 

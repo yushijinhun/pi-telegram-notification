@@ -160,6 +160,8 @@ async function fixture(t: TestContext, options: FixtureOptions = {}) {
   const prompts: string[] = [];
   /** The next model call waits until this is resolved. */
   let held: Promise<void> | undefined;
+  /** What the held model call has written so far. */
+  let heldPartial: AssistantMessage["content"] | undefined;
   let markStarted!: () => void;
   const started = new Promise<void>((resolve) => { markStarted = resolve; });
   const runtime = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null, refreshOnCreate: false });
@@ -213,6 +215,12 @@ async function fixture(t: TestContext, options: FixtureOptions = {}) {
         }
       };
       if (held) {
+        if (heldPartial) {
+          // The message arrives in parts: Pi tells extensions about each.
+          stream.push({ type: "start", partial: { ...message, content: [] } });
+          stream.push({ type: "thinking_delta", contentIndex: 0, delta: "", partial: { ...message, content: heldPartial } });
+          heldPartial = undefined;
+        }
         void held.then(finish);
         held = undefined;
       } else if (options.waitForAbort) {
@@ -301,8 +309,9 @@ async function fixture(t: TestContext, options: FixtureOptions = {}) {
     (entry) => entry.type === "custom" && entry.customType === "telegram-notification",
   ).length;
   /** Hold the next model call. Returns the function that lets it finish. */
-  const hold = () => {
+  const hold = (partial?: AssistantMessage["content"]) => {
     let release!: () => void;
+    heldPartial = partial;
     held = new Promise((resolve) => { release = resolve; });
     return release;
   };
@@ -608,6 +617,34 @@ test("/dashboard says so when an entry shows two Pi processes, because one runs 
   assert.match(own.body.text, /^💤 .+\n.+\nyou: <i>“First task\.”<\/i>\n/);
   assert.match(other.body.text, /^⚙️ .+\n.+\n⚠️ Another Pi process has this session open too, and this is the activity of both\. Send \/reload to tell them apart\.\nyou: <i>“First task\.”<\/i>\n/);
   assert.deepEqual(requests, []);
+});
+
+test("Summary in the middle of a turn tells the summary model what the agent is writing", async (t) => {
+  const f = await fixture(t);
+  await f.session.prompt("First task.");
+  const config = { botToken: TOKEN, chatId: String(CHAT), summaryModel: "remote-test/remote-model" };
+  await writeFile(join(f.dir, "telegram-notification.json"), JSON.stringify(config));
+  f.telegram.send({ text: "/dashboard" });
+  const [entry] = await sent(f, "sendMessage", 1);
+  const button = (entry.body.reply_markup.inline_keyboard.flat() as Array<{ text: string; callback_data: string }>)
+    .find((item) => item.text === "Summary")!;
+
+  // The model is in the middle of its answer to a second prompt. Pi saves the message when it ends.
+  const release = f.hold([{ type: "thinking", thinking: "The parser drops the last token, so I read lexer.ts next." }]);
+  const run = f.session.prompt("Fix the parser.");
+  await waitFor(() => f.live().state === "working");
+  await settle();
+  f.telegram.press(button.callback_data, entry.id!);
+  const summary = await waitFor(() => f.telegram.sent("sendRichMessage")[0]);
+  // The summary model of these tests repeats the transcript it is given.
+  const transcript = summary.body.rich_message.markdown.replaceAll("\\", "");
+  assert.match(transcript, /\n\nEarlier turns, oldest first:\nuser: First task\.\nassistant: Done: First task\.\n\n/);
+  assert.match(
+    transcript,
+    /\n\nThe current turn, which started \d+s ago:\nuser: Fix the parser\.\n\nRight now:\nThe model is writing its next message, for \d+s so far\.\nits thinking so far: The parser drops the last token, so I read lexer\.ts next\.$/,
+  );
+  release();
+  await run;
 });
 
 test("/model lists the session's models, and a button changes the model", async (t) => {
