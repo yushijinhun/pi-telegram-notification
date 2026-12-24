@@ -794,6 +794,8 @@ export class Daemon {
       await this.api("setMyCommands", {
         commands: [
           { command: "ls", description: "Running Pi sessions" },
+          { command: "dashboard", description: "What each session is doing right now" },
+          { command: "model", description: "Choose the model of the session you reply to" },
           { command: "new", description: "Start a session: /new [directory] [prompt]" },
           { command: "stop", description: "Stop the session you reply to" },
           { command: "reload", description: "Reload the session you reply to, or all sessions" },
