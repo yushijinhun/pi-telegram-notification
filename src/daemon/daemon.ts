@@ -7,7 +7,7 @@ import { callTelegram, downloadTelegramFile, TelegramError } from "../api.ts";
 import type { RemoteSettings, TelegramConfig } from "../config.ts";
 import { LinkIndex, type MessageLink } from "../remote/links.ts";
 import { clip } from "../remote/prompt.ts";
-import type { ModelChoice } from "../remote/protocol.ts";
+import type { ModelChoice, ThinkingChoice } from "../remote/protocol.ts";
 import { readActivity, type Activity } from "./activity.ts";
 import { watchScreenLock } from "./away.ts";
 import { findSessionFile, isDirectory, matchDirectory, readSessionHeader, recentDirectories, tildify } from "./dirs.ts";
@@ -277,6 +277,7 @@ export class Daemon {
     if (name === "stop") return this.stopCommand(id, link);
     if (name === "reload") return this.reloadCommand(id, link);
     if (command && name === "model" && !command.args) return this.modelCommand(id, link);
+    if (command && name === "thinking") return this.thinkingCommand(id, link, command.args);
     if (command) {
       if (!link) {
         await this.say(id, `To run /${command.name} in a session, send it as a reply to a message from that session. /help lists this bot's commands.`);
@@ -304,6 +305,7 @@ export class Daemon {
       "/ls – running sessions, with buttons for the last answer, stopping, and notifications",
       "/dashboard – what each session is doing right now, where it is stuck, and for how long (alias /d). React to one of its messages with any emoji to refresh it.",
       "/model – choose the session's model with buttons",
+      "/thinking [level] – choose the session's thinking level with buttons, or set it, as in /thinking high",
       "/new [directory] [prompt] – start a session. The directory can be the start of a project's name. As a reply, it starts in that session's directory.",
       "/stop – stop the session you reply to, or the only one working",
       "/reload – reload the session you reply to, or every session. A working session reloads when it stops.",
@@ -557,6 +559,33 @@ export class Daemon {
     });
   }
 
+  /** Set the session's thinking level, or show the levels of its model as buttons when none is given. */
+  private async thinkingCommand(messageId: number, link: MessageLink | undefined, level: string): Promise<void> {
+    if (!link) {
+      await this.say(messageId, "Reply to a message from a session to choose its thinking level.");
+      return;
+    }
+    const live = this.hub.find(link.session);
+    if (!live) {
+      await this.say(messageId, "That session is not running.");
+      return;
+    }
+    // Older extension versions do not know this request, so do not wait the usual time.
+    const result = await this.hub.request(live, { type: "thinking", ...(level ? { level } : {}) }, 5_000);
+    const choice = result.thinking;
+    if (!choice) {
+      const message = result.message === "Pi did not answer."
+        ? "Pi did not answer. Reload the session (reply /reload) to use thinking level selection, then send /thinking again."
+        : result.message ?? "This Pi session reported no thinking levels.";
+      await this.say(messageId, message, { session: live });
+      return;
+    }
+    await this.say(messageId, `Choose a thinking level for ${label(live)}.\nCurrent: ${choice.current}.`, {
+      keyboard: thinkingKeyboard(live, choice),
+      session: live,
+    });
+  }
+
   private async stopCommand(messageId: number, link: MessageLink | undefined): Promise<void> {
     if (link) {
       const live = this.hub.find(link.session);
@@ -588,6 +617,7 @@ export class Daemon {
     const [action = "", key = "", index = "0"] = (query.data ?? "").split(":");
     const where = query.message?.message_id;
     if ("lxofap".includes(action) && action.length === 1) return this.onSessionButton(query, action, key);
+    if (action === "t") return this.onThinkingButton(query, key, index);
 
     const pending = this.recall(key);
     if (!pending) {
@@ -650,6 +680,21 @@ export class Daemon {
     } else {
       await this.answer(query.id);
     }
+  }
+
+  /** A level button of the /thinking question. */
+  private async onThinkingButton(query: TgCallbackQuery, sessionId: string, level: string): Promise<void> {
+    const where = query.message?.message_id;
+    const live = this.hub.find(sessionId);
+    if (!live) {
+      await this.answer(query.id, "That session has closed.");
+      if (where !== undefined) await this.edit(where, "That session has closed.", { keyboard: [] });
+      return;
+    }
+    const result = await this.hub.request(live, { type: "thinking", level });
+    const done = result.message ?? (result.ok ? `Thinking level: ${level}.` : "Pi did not change the thinking level.");
+    await this.answer(query.id, done);
+    if (where !== undefined) await this.edit(where, done, { keyboard: [] });
   }
 
   /** Buttons of /ls entries and of the stop question. */
@@ -796,6 +841,7 @@ export class Daemon {
           { command: "ls", description: "Running Pi sessions" },
           { command: "dashboard", description: "What each session is doing right now" },
           { command: "model", description: "Choose the model of the session you reply to" },
+          { command: "thinking", description: "Choose the thinking level of the session you reply to" },
           { command: "new", description: "Start a session: /new [directory] [prompt]" },
           { command: "stop", description: "Stop the session you reply to" },
           { command: "reload", description: "Reload the session you reply to, or all sessions" },
@@ -858,6 +904,15 @@ function modelKeyboard(key: string, models: ModelChoice[], page: number): TgButt
     if (page < pages - 1) arrows.push(button("→", `>:${key}:${page + 1}`));
     rows.push(arrows);
   }
+  return rows;
+}
+
+/** Three levels per row, with a mark on the current one. The button names the session, so it needs no pending state. */
+function thinkingKeyboard(live: LiveSession, choice: ThinkingChoice): TgButton[][] {
+  const buttons = choice.levels.map((level) =>
+    button(`${level === choice.current ? "✓ " : ""}${level}`, `t:${live.session.id}:${level}`));
+  const rows: TgButton[][] = [];
+  for (let start = 0; start < buttons.length; start += 3) rows.push(buttons.slice(start, start + 3));
   return rows;
 }
 

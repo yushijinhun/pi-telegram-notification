@@ -64,6 +64,8 @@ export interface Result {
   message?: string;
   /** Models the session can switch to, for a /model choice. */
   models?: ModelChoice[];
+  /** Thinking levels of the session's model, for a /thinking choice. */
+  thinking?: ThinkingChoice;
 }
 
 /** A model that a session can switch to. */
@@ -75,6 +77,13 @@ export interface ModelChoice {
   current?: boolean;
 }
 
+/** The thinking levels that a session's model supports. */
+export interface ThinkingChoice {
+  levels: string[];
+  /** The level the session uses now. */
+  current: string;
+}
+
 export type ClientMessage = Hello | Update | Result;
 
 /** replyTo is the Telegram message that Pi's answer replies to. */
@@ -83,6 +92,8 @@ export type Request =
   | { type: "command"; id: string; text: string; replyTo: number }
   | { type: "models"; id: string }
   | { type: "model"; id: string; provider: string; modelId: string }
+  /** Without a level, the session answers with the levels of its model. */
+  | { type: "thinking"; id: string; level?: string }
   | { type: "stop"; id: string }
   | { type: "notify"; id: string; enabled: boolean }
   | { type: "summary"; id: string; replyTo: number }

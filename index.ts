@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { hostname } from "node:os";
 import { join } from "node:path";
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { getSupportedThinkingLevels, type AssistantMessage } from "@earendil-works/pi-ai";
 import {
   getAgentDir,
   type AgentActivityOutcome,
@@ -23,6 +23,7 @@ import {
   type Hello,
   type ModelChoice,
   type Request,
+  type Result,
   type SessionInfo,
   type SessionState,
 } from "./src/remote/protocol.ts";
@@ -400,13 +401,13 @@ export default function (pi: ExtensionAPI) {
     expected = undefined;
   }
 
-  function answer(id: string, ok: boolean, message?: string, models?: ModelChoice[]): void {
+  function answer(id: string, ok: boolean, message?: string, choices?: Pick<Result, "models" | "thinking">): void {
     remote?.send({
       type: "result",
       id,
       ok,
       ...(message ? { message } : {}),
-      ...(models ? { models } : {}),
+      ...choices,
     });
   }
 
@@ -559,7 +560,7 @@ export default function (pi: ExtensionAPI) {
 
       case "models": {
         const models = modelChoices(ctx);
-        answer(request.id, models.length > 0, models.length ? undefined : "No model has credentials configured.", models);
+        answer(request.id, models.length > 0, models.length ? undefined : "No model has credentials configured.", { models });
         return;
       }
 
@@ -573,6 +574,32 @@ export default function (pi: ExtensionAPI) {
         answer(request.id, ok, ok
           ? `Model: ${modelLabel(ctx)}.`
           : `${model.provider}/${model.id} has no credentials configured.`);
+        return;
+      }
+
+      case "thinking": {
+        if (!ctx.model) {
+          answer(request.id, false, "This session has no model.");
+          return;
+        }
+        // The same levels Pi's /thinking offers.
+        const levels = getSupportedThinkingLevels(ctx.model);
+        if (request.level === undefined) {
+          if (levels.length < 2) {
+            answer(request.id, false, `${ctx.model.provider}/${ctx.model.id} does not support thinking.`);
+          } else {
+            answer(request.id, true, undefined, { thinking: { levels, current: pi.getThinkingLevel() } });
+          }
+          return;
+        }
+        const wanted = request.level.trim().toLowerCase();
+        const level = levels.find((candidate) => candidate === wanted);
+        if (!level) {
+          answer(request.id, false, `Unknown thinking level "${request.level}". Available levels: ${levels.join(", ")}.`);
+          return;
+        }
+        pi.setThinkingLevel(level);
+        answer(request.id, true, `Thinking level: ${pi.getThinkingLevel()}.`);
         return;
       }
 

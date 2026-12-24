@@ -178,7 +178,7 @@ async function fixture(t: TestContext, options: FixtureOptions = {}) {
     }, {
       id: "second-model",
       name: "Second model",
-      reasoning: false,
+      reasoning: true,
       input: ["text"],
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
       contextWindow: 100_000,
@@ -491,6 +491,40 @@ test("/model lists the session's models, and a button changes the model", async 
   const edited = await waitFor(() => f.telegram.sent("editMessageText")[0]);
   assert.match(edited.body.text, /^Model: remote-test\/second-model/);
   assert.deepEqual(edited.body.reply_markup.inline_keyboard, []);
+});
+
+test("/thinking lists the model's thinking levels, and a button or a level sets one", async (t) => {
+  const f = await fixture(t);
+  f.telegram.send({ text: "/ls" });
+  const entry = await waitFor(() => f.telegram.sent("sendMessage")[0]);
+  const reply = { reply_to_message: { message_id: entry.id } };
+
+  // The first model does not reason.
+  f.telegram.send({ text: "/thinking", ...reply });
+  const refused = await waitFor(() => f.telegram.sent("sendMessage")[1]);
+  assert.equal(refused.body.text, "remote-test/remote-model does not support thinking.");
+
+  await f.session.setModel(f.session.modelRuntime.getModel("remote-test", "second-model")!);
+  f.session.setThinkingLevel("low");
+  f.telegram.send({ text: "/thinking", ...reply });
+  const chooser = await waitFor(() => f.telegram.sent("sendMessage")[2]);
+  assert.match(chooser.body.text, /^Choose a thinking level for .+\nCurrent: low\.$/);
+  const buttons = (chooser.body.reply_markup.inline_keyboard.flat() as Array<{ text: string; callback_data: string }>);
+  assert.deepEqual(buttons.map((item) => item.text), ["off", "minimal", "✓ low", "medium", "high"]);
+
+  f.telegram.press(buttons[4].callback_data, chooser.id!);
+  const edited = await waitFor(() => f.telegram.sent("editMessageText")[0]);
+  assert.equal(edited.body.text, "Thinking level: high.");
+  assert.equal(f.session.thinkingLevel, "high");
+
+  f.telegram.send({ text: "/thinking minimal", ...reply });
+  const set = await waitFor(() => f.telegram.sent("sendMessage")[3]);
+  assert.equal(set.body.text, "Thinking level: minimal.");
+  assert.equal(f.session.thinkingLevel, "minimal");
+
+  f.telegram.send({ text: "/thinking max", ...reply });
+  const unknown = await waitFor(() => f.telegram.sent("sendMessage")[4]);
+  assert.equal(unknown.body.text, 'Unknown thinking level "max". Available levels: off, minimal, low, medium, high.');
 });
 
 /** With waitForAbort, a run only ends when it is aborted. Returns the notification of one such run. */
